@@ -20,28 +20,35 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # für --generate-notes (braucht volle History)
+          persist-credentials: false
 
       # ─── Version ──────────────────────────────────────────────────────────
       - name: Read version from manifest.json
         id: ver
         run: |
-          VERSION=$(node -e "console.log(require('./manifest.json').version)")
-          echo "version=$VERSION"   >> $GITHUB_OUTPUT
-          echo "tag=v$VERSION"      >> $GITHUB_OUTPUT
-          echo "zip=invoiceflow-v${VERSION}.zip" >> $GITHUB_OUTPUT
+          VERSION=$(python3 -IB scripts/release-guards.py version)
+          echo "version=$VERSION"   >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION"      >> "$GITHUB_OUTPUT"
+          echo "zip=invoiceflow-v${VERSION}.zip" >> "$GITHUB_OUTPUT"
 
       # ─── Duplikat-Schutz ──────────────────────────────────────────────────
-      - name: Abort if tag already exists
+      - name: Abort if tag already exists or cannot be verified
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          if git ls-remote --tags origin | grep -q "refs/tags/${TAG}$"; then
-            echo "ERROR: Tag $TAG existiert bereits."
-            echo "       Bitte die Version in manifest.json erhöhen."
-            exit 1
-          fi
-          echo "Tag $TAG ist neu – fahre fort."
+          python3 -IB scripts/release-guards.py new-tag --tag "$TAG"
 
       # ─── Validierung (gleich wie CI) ──────────────────────────────────────
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Validate release guards
+        run: |
+          python3 -IB scripts/test-release-guards.py
+          bash -n scripts/check-framework-pilot.sh
+          python3 -IB scripts/check-adf-offline.py
+
       - name: Validate manifest.json
         run: |
           node -e "
@@ -51,49 +58,41 @@ jobs:
             console.log('manifest.json OK');
           "
 
-      - name: Syntax-check JS files
+      - name: Syntax-check all JS files
         run: |
-          for f in src/background.js src/content.js src/options.js src/popup.js src/plugins/*.js; do
-            node --check "$f" || exit 1
-          done
-          echo "All JS files OK."
+          set -euo pipefail
+          find src -name '*.js' -type f -print0 | xargs -0 -r -n1 node --check
+
+      # The current 0.2.5 tag is already published; all future releases must
+      # have the actual product suite introduced by PR #9.
+      - name: Run product unit tests
+        run: npm test
 
       # ─── ZIP bauen ────────────────────────────────────────────────────────
       - name: Build extension zip
+        env:
+          ZIP: ${{ steps.ver.outputs.zip }}
         run: |
-          ZIP="${{ steps.ver.outputs.zip }}"
-
-          zip -r "$ZIP" \
-            manifest.json \
-            popup.html \
-            options.html \
-            src/ \
-            icons/icon16.png \
-            icons/icon48.png \
-            icons/icon128.png \
-            --exclude "*.DS_Store"
-
-          echo ""
-          echo "=== ZIP-Inhalt ==="
+          python3 -IB scripts/release-guards.py build "$ZIP"
           unzip -l "$ZIP"
-          echo ""
-          echo "Größe: $(du -k "$ZIP" | cut -f1) KB"
 
       # ─── Release erstellen ────────────────────────────────────────────────
       - name: Create GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          ZIP: ${{ steps.ver.outputs.zip }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          ZIP="${{ steps.ver.outputs.zip }}"
-          VERSION="${{ steps.ver.outputs.version }}"
-
+          python3 -IB scripts/release-guards.py verify "$ZIP"
+          python3 -IB scripts/release-guards.py new-tag --tag "$TAG"
           gh release create "$TAG" \
             --title "${TAG}" \
             --generate-notes \
             --verify-tag=false \
+            --target "$GITHUB_SHA" \
             "$ZIP#InvoiceFlow ${VERSION} (Chrome/Edge Extension)"
 
           echo ""
           echo "Release erstellt: $TAG"
-          echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
