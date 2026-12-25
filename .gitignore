@@ -1,2 +1,7 @@
+node_modules/
+*.zip
+.DS_Store
+graphify-out/
+
 # Local ADF state/handover (never commit runtime evidence)
 .specify/native/
