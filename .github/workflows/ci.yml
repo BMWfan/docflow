@@ -11,6 +11,9 @@ on:
       - 'release/**'
       - main
 
+permissions:
+  contents: read
+
 jobs:
   # ─── Statische Prüfungen ──────────────────────────────────────────────────
   validate:
@@ -19,6 +22,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate release guards
+        run: |
+          python3 -IB scripts/test-release-guards.py
+          python3 -IB scripts/release-guards.py version
+          bash -n scripts/check-framework-pilot.sh
+          python3 -IB scripts/check-adf-offline.py
 
       - name: Validate manifest.json
         run: |
@@ -65,42 +77,31 @@ jobs:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
 
     steps:
-      - name: Source branch must be release/*
+      - name: Source branch must be release/* from this repository
+        env:
+          SOURCE: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         run: |
-          SOURCE="${{ github.head_ref }}"
-          echo "PR source branch: $SOURCE"
-          if [[ ! "$SOURCE" =~ ^release/ ]]; then
-            echo ""
-            echo "ERROR: Direkte PRs nach main sind nicht erlaubt."
-            echo "       Nur release/* Branches dürfen in main gemerged werden."
-            echo "       Aktueller Branch: $SOURCE"
-            echo ""
-            echo "Korrekter Workflow:"
-            echo "  feature/xyz  ──►  release/x.y.z  ──►  main"
-            echo "  fix/xyz      ──►  release/x.y.z  ──►  main"
+          set -euo pipefail
+          [[ -n "$BASE_REPO" && "$HEAD_REPO" == "$BASE_REPO" ]] || {
+            echo "Release branch must belong to this repository."
             exit 1
-          fi
-          echo "Branch policy OK: $SOURCE → main"
+          }
+          [[ "$SOURCE" =~ ^release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "Only release/x.y.z may target main."
+            exit 1
+          }
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Version in manifest.json muss zum Branch passen
+        env:
+          SOURCE: ${{ github.head_ref }}
         run: |
-          SOURCE="${{ github.head_ref }}"
-          BRANCH_VERSION="${SOURCE#release/}"
-          MANIFEST_VERSION=$(node -e "console.log(require('./manifest.json').version)")
-
-          echo "Branch-Version:   $BRANCH_VERSION"
-          echo "Manifest-Version: $MANIFEST_VERSION"
-
-          if [ "$BRANCH_VERSION" != "$MANIFEST_VERSION" ]; then
-            echo ""
-            echo "ERROR: manifest.json version ($MANIFEST_VERSION) stimmt nicht"
-            echo "       mit dem Branch-Namen ($SOURCE → $BRANCH_VERSION) überein."
-            echo "       Bitte manifest.json anpassen."
-            exit 1
-          fi
-          echo "Versionen stimmen überein: $MANIFEST_VERSION"
+          python3 -IB scripts/release-guards.py match-version --source "$SOURCE"
 
   # ─── Build-Test (gleiche Logik wie Release) ───────────────────────────────
   build:
@@ -110,24 +111,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Build zip
         run: |
-          VERSION=$(node -e "console.log(require('./manifest.json').version)")
+          VERSION=$(python3 -IB scripts/release-guards.py version)
           ZIP="invoiceflow-v${VERSION}.zip"
 
-          zip -r "$ZIP" \
-            manifest.json \
-            popup.html \
-            options.html \
-            src/ \
-            icons/icon16.png \
-            icons/icon48.png \
-            icons/icon128.png \
-            --exclude "*.DS_Store"
+          python3 -IB scripts/release-guards.py build "$ZIP"
 
-          echo "ZIP=$ZIP" >> $GITHUB_ENV
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
           SIZE=$(du -k "$ZIP" | cut -f1)
           echo ""
